@@ -1,8 +1,10 @@
 package com.sk89q.worldedit.bukkit.adapter.impl.fawe.v1_21_11;
 
 import com.fastasyncworldedit.bukkit.adapter.AbstractBukkitGetBlocks;
+import com.fastasyncworldedit.bukkit.util.BukkitTaskManager;
 import com.fastasyncworldedit.bukkit.adapter.DelegateSemaphore;
 import com.fastasyncworldedit.bukkit.adapter.NativeEntityFunctionSet;
+import com.fastasyncworldedit.bukkit.util.PaperSupport;
 import com.fastasyncworldedit.core.FaweCache;
 import com.fastasyncworldedit.core.configuration.Settings;
 import com.fastasyncworldedit.core.extent.processor.heightmap.HeightMapType;
@@ -25,7 +27,6 @@ import com.sk89q.worldedit.util.SideEffect;
 import com.sk89q.worldedit.util.formatting.text.TextComponent;
 import com.sk89q.worldedit.world.biome.BiomeType;
 import com.sk89q.worldedit.world.block.BlockTypesCache;
-import io.papermc.lib.PaperLib;
 import io.papermc.paper.event.block.BeaconDeactivatedEvent;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
@@ -45,10 +46,9 @@ import net.minecraft.world.level.block.entity.BeaconBlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.DataLayer;
-import net.minecraft.world.level.chunk.HashMapPalette;
+import net.minecraft.world.level.chunk.GlobalPalette;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
-import net.minecraft.world.level.chunk.LinearPalette;
 import net.minecraft.world.level.chunk.Palette;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.PalettedContainerRO;
@@ -56,8 +56,6 @@ import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.level.storage.ValueInput;
 import org.apache.logging.log4j.Logger;
-import org.bukkit.Bukkit;
-import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.craftbukkit.CraftWorld;
 import org.bukkit.craftbukkit.block.CraftBlock;
@@ -349,37 +347,42 @@ public class PaperweightGetBlocks extends AbstractBukkitGetBlocks<ServerLevel, L
             }
             copies.put(copyKey, copy);
         }
-        // Remove existing tiles. Create a copy so that we can remove blocks
-        Map<BlockPos, BlockEntity> chunkTiles = new HashMap<>(nmsChunk.getBlockEntities());
-        // Store beacon positions for deferred sound/event handling (but remove block entity immediately)
-        List<BlockPos> beaconPositions = null;
-        if (!chunkTiles.isEmpty()) {
-            for (Map.Entry<BlockPos, BlockEntity> entry : chunkTiles.entrySet()) {
-                final BlockPos pos = entry.getKey();
-                final int lx = pos.getX() & 15;
-                final int ly = pos.getY();
-                final int lz = pos.getZ() & 15;
-                final int layer = ly >> 4;
-                if (!set.hasSection(layer)) {
-                    continue;
-                }
+        List<BlockPos> beaconPositions = BukkitTaskManager.syncRegion(nmsWorld.getWorld(), chunkX, chunkZ, () -> {
+            // Remove existing tiles. Create a copy so that we can remove blocks
+            Map<BlockPos, BlockEntity> chunkTiles = new HashMap<>(nmsChunk.getBlockEntities());
+            // Store beacon positions for deferred sound/event handling (but remove block entity immediately)
+            List<BlockPos> positions = null;
+            if (!chunkTiles.isEmpty()) {
+                for (Map.Entry<BlockPos, BlockEntity> entry : chunkTiles.entrySet()) {
+                    final BlockPos pos = entry.getKey();
+                    final int lx = pos.getX() & 15;
+                    final int ly = pos.getY();
+                    final int lz = pos.getZ() & 15;
+                    final int layer = ly >> 4;
+                    if (!set.hasSection(layer)) {
+                        continue;
+                    }
 
-                int ordinal = set.getBlock(lx, ly, lz).getOrdinal();
-                if (ordinal != BlockTypesCache.ReservedIDs.__RESERVED__) {
-                    BlockEntity tile = entry.getValue();
-                    if (createCopy) {
-                        copy.storeTile(tile);
-                    }
-                    if (PaperLib.isPaper() && tile instanceof BeaconBlockEntity) {
-                        if (beaconPositions == null) {
-                            beaconPositions = new ArrayList<>();
+                    int ordinal = set.getBlock(lx, ly, lz).getOrdinal();
+                    if (ordinal != BlockTypesCache.ReservedIDs.__RESERVED__) {
+                        BlockEntity tile = entry.getValue();
+                        if (createCopy) {
+                            copy.storeTile(tile);
                         }
-                        beaconPositions.add(pos.immutable());
+                        if (PaperSupport.isPaper() && tile instanceof BeaconBlockEntity) {
+                            if (positions == null) {
+                                positions = new ArrayList<>();
+                            }
+                            positions.add(pos.immutable());
+                            PaperweightPlatformAdapter.removeBeacon(tile, nmsChunk);
+                            continue;
+                        }
+                        nmsChunk.removeBlockEntity(pos);
                     }
-                    nmsChunk.removeBlockEntity(pos);
                 }
             }
-        }
+            return positions;
+        });
         final BiomeType[][] biomes = set.getBiomes();
 
         int bitMask = 0;
@@ -603,32 +606,13 @@ public class PaperweightGetBlocks extends AbstractBukkitGetBlocks<ServerLevel, L
             if (beaconPositions != null && !beaconPositions.isEmpty()) {
                 final List<BlockPos> finalBeaconPositions = beaconPositions;
 
-                if (FoliaUtil.isFoliaServer()) {
+                // On non-Folia Paper, add to syncTasks
+                syncTasks.add(() -> {
                     for (BlockPos beaconPos : finalBeaconPositions) {
-                        Location location = new Location(
-                                nmsWorld.getWorld(),
-                                beaconPos.getX(),
-                                beaconPos.getY(),
-                                beaconPos.getZ()
-                        );
-                        Bukkit.getServer().getRegionScheduler().execute(
-                                WorldEditPlugin.getInstance(),
-                                location,
-                                () -> {
-                                    BeaconBlockEntity.playSound(nmsWorld, beaconPos, SoundEvents.BEACON_DEACTIVATE);
-                                    new BeaconDeactivatedEvent(CraftBlock.at(nmsWorld, beaconPos)).callEvent();
-                                }
-                        );
+                        BeaconBlockEntity.playSound(nmsWorld, beaconPos, SoundEvents.BEACON_DEACTIVATE);
+                        new BeaconDeactivatedEvent(CraftBlock.at(nmsWorld, beaconPos)).callEvent();
                     }
-                } else {
-                    // On non-Folia Paper, add to syncTasks
-                    syncTasks.add(() -> {
-                        for (BlockPos beaconPos : finalBeaconPositions) {
-                            BeaconBlockEntity.playSound(nmsWorld, beaconPos, SoundEvents.BEACON_DEACTIVATE);
-                            new BeaconDeactivatedEvent(CraftBlock.at(nmsWorld, beaconPos)).callEvent();
-                        }
-                    });
-                }
+                });
             }
 
             Set<UUID> entityRemoves = set.getEntityRemoves();
@@ -649,7 +633,7 @@ public class PaperweightGetBlocks extends AbstractBukkitGetBlocks<ServerLevel, L
                             entityRemoves.remove(uuid);
                         }
                     }
-                    if (Settings.settings().EXPERIMENTAL.REMOVE_ENTITY_FROM_WORLD_ON_CHUNK_FAIL) {
+                    if (!FoliaUtil.isFoliaServer() && Settings.settings().EXPERIMENTAL.REMOVE_ENTITY_FROM_WORLD_ON_CHUNK_FAIL) {
                         for (UUID uuid : entityRemoves) {
                             Entity entity = nmsWorld.getEntities().get(uuid);
                             if (entity != null) {
@@ -706,19 +690,15 @@ public class PaperweightGetBlocks extends AbstractBukkitGetBlocks<ServerLevel, L
                                         z
                                 );
                                 if (FoliaUtil.isFoliaServer()) {
-                                    Location location = new Location(nmsWorld.getWorld(), x, y, z);
-                                    Bukkit.getServer().getRegionScheduler().execute(WorldEditPlugin.getInstance(), location, () -> {
-                                        if (!nmsWorld.addFreshEntity(entity, CreatureSpawnEvent.SpawnReason.CUSTOM)) {
-                                            onError.run();
-                                            // Unsuccessful create should not be saved to history
-                                            iterator.remove();
-                                        }
-                                    });
+                                    if (!nmsWorld.addFreshEntity(entity, CreatureSpawnEvent.SpawnReason.CUSTOM)) {
+                                        onError.run();
+                                        iterator.remove();
+                                    }
                                 } else {
                                     if (!set.getSideEffectSet().shouldApply(SideEffect.ENTITY_EVENTS)) {
                                         entity.spawnReason = CreatureSpawnEvent.SpawnReason.CUSTOM;
                                         entity.generation = false;
-                                        if (PaperLib.isPaper()) {
+                                        if (PaperSupport.isPaper()) {
                                             if (!nmsWorld.moonrise$getEntityLookup().addNewEntity(entity, false)) {
                                                 onError.run();
                                             }
@@ -758,38 +738,18 @@ public class PaperweightGetBlocks extends AbstractBukkitGetBlocks<ServerLevel, L
                         final int z = blockHash.z() + bz;
                         final BlockPos pos = new BlockPos(x, y, z);
 
-                        if (FoliaUtil.isFoliaServer()) {
-                            Location location = new Location(nmsWorld.getWorld(), x, y, z);
-                            Bukkit.getServer().getRegionScheduler().execute(WorldEditPlugin.getInstance(), location, () -> {
-                                synchronized (nmsWorld) {
-                                    BlockEntity tileEntity = nmsWorld.getBlockEntity(pos);
-                                    if (tileEntity == null || tileEntity.isRemoved()) {
-                                        nmsWorld.removeBlockEntity(pos);
-                                        tileEntity = nmsWorld.getBlockEntity(pos);
-                                    }
-                                    if (tileEntity != null) {
-                                        ValueInput input = createInput(nativeTag.linTag().toBuilder()
-                                                .putInt("x", x).putInt("y", y).putInt("z", z)
-                                                .build()
-                                        );
-                                        tileEntity.loadWithComponents(input);
-                                    }
-                                }
-                            });
-                        } else {
-                            synchronized (nmsWorld) {
-                                BlockEntity tileEntity = nmsWorld.getBlockEntity(pos);
-                                if (tileEntity == null || tileEntity.isRemoved()) {
-                                    nmsWorld.removeBlockEntity(pos);
-                                    tileEntity = nmsWorld.getBlockEntity(pos);
-                                }
-                                if (tileEntity != null) {
-                                    ValueInput input = createInput(nativeTag.linTag().toBuilder()
-                                            .putInt("x", x).putInt("y", y).putInt("z", z)
-                                            .build()
-                                    );
-                                    tileEntity.loadWithComponents(input);
-                                }
+                        synchronized (nmsWorld) {
+                            BlockEntity tileEntity = nmsWorld.getBlockEntity(pos);
+                            if (tileEntity == null || tileEntity.isRemoved()) {
+                                nmsWorld.removeBlockEntity(pos);
+                                tileEntity = nmsWorld.getBlockEntity(pos);
+                            }
+                            if (tileEntity != null) {
+                                ValueInput input = createInput(nativeTag.linTag().toBuilder()
+                                        .putInt("x", x).putInt("y", y).putInt("z", z)
+                                        .build()
+                                );
+                                tileEntity.loadWithComponents(input);
                             }
                         }
                     }
@@ -818,7 +778,7 @@ public class PaperweightGetBlocks extends AbstractBukkitGetBlocks<ServerLevel, L
                     }
                 };
             }
-            return handleCallFinalizer(syncTasks, callback, finalizer);
+            return handleCallFinalizer(nmsWorld.getWorld(), syncTasks, callback, finalizer);
         }
     }
 
@@ -904,7 +864,7 @@ public class PaperweightGetBlocks extends AbstractBukkitGetBlocks<ServerLevel, L
                 new BitArrayUnstretched(bitsPerEntry, 4096, blockStates).toRaw(data);
 
                 int num_palette;
-                if (palette instanceof LinearPalette || palette instanceof HashMapPalette) {
+                if (!(palette instanceof GlobalPalette)) {
                     num_palette = palette.getSize();
                 } else {
                     // The section's palette is the global block palette.
@@ -1102,7 +1062,7 @@ public class PaperweightGetBlocks extends AbstractBukkitGetBlocks<ServerLevel, L
                             dataObject);
                     int paletteSize;
 
-                    if (palette instanceof LinearPalette || palette instanceof HashMapPalette) {
+                    if (!(palette instanceof GlobalPalette)) {
                         paletteSize = palette.getSize();
                     } else {
                         super.trim(false, i);

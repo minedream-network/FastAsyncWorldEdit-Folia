@@ -19,6 +19,8 @@
 
 package com.sk89q.worldedit.bukkit;
 
+import com.fastasyncworldedit.bukkit.util.PaperSupport;
+
 import com.fastasyncworldedit.core.util.FoliaUtil;
 import com.fastasyncworldedit.core.util.TaskManager;
 import com.sk89q.worldedit.bukkit.adapter.BukkitImplAdapter;
@@ -29,7 +31,6 @@ import com.sk89q.worldedit.entity.metadata.EntityProperties;
 import com.sk89q.worldedit.extent.Extent;
 import com.sk89q.worldedit.util.Location;
 import com.sk89q.worldedit.world.NullWorld;
-import io.papermc.lib.PaperLib;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.EntityType;
 
@@ -88,7 +89,7 @@ public class BukkitEntity implements Entity {
     public boolean setLocation(Location location) {
         org.bukkit.entity.Entity entity = entityRef.get();
         if (entity != null) {
-            if (PaperLib.isPaper()) {
+            if (PaperSupport.isPaper()) {
                 entity.teleportAsync(BukkitAdapter.adapt(location));
                 return true;
             }
@@ -109,13 +110,25 @@ public class BukkitEntity implements Entity {
             BukkitImplAdapter adapter = WorldEditPlugin.getInstance().getBukkitImplAdapter();
             if (adapter != null) {
                 if (FoliaUtil.isFoliaServer()) {
-                    org.bukkit.Location location = entity.getLocation();
+                    if (Bukkit.isOwnedByCurrentRegion(entity)) {
+                        return adapter.getEntity(entity);
+                    }
                     CompletableFuture<BaseEntity> future = new CompletableFuture<>();
-                    Bukkit.getServer().getRegionScheduler().run(
+                    boolean scheduled = entity.getScheduler().execute(
                             WorldEditPlugin.getInstance(),
-                            location,
-                            scheduledTask -> future.complete(adapter.getEntity(entity))
+                            () -> {
+                                try {
+                                    future.complete(adapter.getEntity(entity));
+                                } catch (Throwable e) {
+                                    future.completeExceptionally(e);
+                                }
+                            },
+                            () -> future.complete(null),
+                            1
                     );
+                    if (!scheduled) {
+                        return null;
+                    }
                     return future.join();
                 }
                 return adapter.getEntity(entity);
@@ -134,8 +147,11 @@ public class BukkitEntity implements Entity {
                 org.bukkit.entity.Entity entity = entityRef.get();
                 if (entity != null) {
                     try {
-                        entity.getScheduler().execute(WorldEditPlugin.getInstance(), entity::remove, null, 1);
-                        return true;
+                        if (Bukkit.isOwnedByCurrentRegion(entity)) {
+                            entity.remove();
+                            return entity.isDead();
+                        }
+                        return entity.getScheduler().execute(WorldEditPlugin.getInstance(), entity::remove, null, 1);
                     } catch (UnsupportedOperationException e) {
                         return false;
                     }

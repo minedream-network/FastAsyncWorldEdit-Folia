@@ -1,7 +1,12 @@
 package com.sk89q.worldedit.bukkit.adapter.impl.fawe.v1_21_9;
 
+import com.fastasyncworldedit.core.util.FoliaUtil;
+
+import com.fastasyncworldedit.bukkit.util.BukkitTaskManager;
+
 import com.fastasyncworldedit.bukkit.adapter.FaweAdapter;
 import com.fastasyncworldedit.bukkit.adapter.NMSRelighterFactory;
+import com.fastasyncworldedit.bukkit.util.PaperSupport;
 import com.fastasyncworldedit.core.FaweCache;
 import com.fastasyncworldedit.core.entity.LazyBaseEntity;
 import com.fastasyncworldedit.core.extent.processor.PlacementStateProcessor;
@@ -10,7 +15,6 @@ import com.fastasyncworldedit.core.nbt.FaweCompoundTag;
 import com.fastasyncworldedit.core.queue.IBatchProcessor;
 import com.fastasyncworldedit.core.queue.IChunkGet;
 import com.fastasyncworldedit.core.queue.implementation.packet.ChunkPacket;
-import com.fastasyncworldedit.core.util.FoliaUtil;
 import com.fastasyncworldedit.core.util.NbtUtils;
 import com.fastasyncworldedit.core.util.TaskManager;
 import com.google.common.base.Preconditions;
@@ -20,9 +24,9 @@ import com.google.common.collect.Sets;
 import com.mojang.serialization.Codec;
 import com.sk89q.jnbt.Tag;
 import com.sk89q.worldedit.EditSession;
+import com.sk89q.worldedit.MaxChangedBlocksException;
 import com.sk89q.worldedit.blocks.BaseItemStack;
 import com.sk89q.worldedit.bukkit.BukkitAdapter;
-import com.sk89q.worldedit.bukkit.WorldEditPlugin;
 import com.sk89q.worldedit.bukkit.adapter.BukkitImplAdapter;
 import com.sk89q.worldedit.bukkit.adapter.ext.fawe.v1_21_9.PaperweightAdapter;
 import com.sk89q.worldedit.bukkit.adapter.impl.fawe.v1_21_9.regen.PaperweightRegen;
@@ -53,9 +57,9 @@ import com.sk89q.worldedit.world.block.BlockTypesCache;
 import com.sk89q.worldedit.world.entity.EntityType;
 import com.sk89q.worldedit.world.generation.ConfiguredFeatureType;
 import com.sk89q.worldedit.world.generation.StructureType;
+import com.sk89q.worldedit.world.generation.TreeType;
 import com.sk89q.worldedit.world.item.ItemType;
 import com.sk89q.worldedit.world.registry.BlockMaterial;
-import io.papermc.lib.PaperLib;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
@@ -93,6 +97,7 @@ import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
+import net.minecraft.world.level.levelgen.placement.PlacedFeature;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.Structure;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
@@ -133,7 +138,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalInt;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -578,17 +582,7 @@ public final class PaperweightFaweAdapter extends FaweAdapter<net.minecraft.nbt.
     }
 
     private <T> T syncRegion(World world, BlockVector3 pt, java.util.function.Supplier<T> supplier) {
-        if (FoliaUtil.isFoliaServer()) {
-            Location location = new Location(world, pt.x(), pt.y(), pt.z());
-            CompletableFuture<T> future = new CompletableFuture<>();
-            Bukkit.getServer().getRegionScheduler().run(
-                    WorldEditPlugin.getInstance(),
-                    location,
-                    scheduledTask -> future.complete(supplier.get())
-            );
-            return future.join();
-        }
-        return TaskManager.taskManager().sync(supplier);
+        return BukkitTaskManager.syncRegion(world, pt.x() >> 4, pt.z() >> 4, supplier);
     }
 
     @Override
@@ -603,7 +597,9 @@ public final class PaperweightFaweAdapter extends FaweAdapter<net.minecraft.nbt.
 
         FaweBlockStateListPopulator populator = new FaweBlockStateListPopulator(serverLevel);
         List<CraftBlockState> placed = syncRegion(world, pt, () -> {
-            preCaptureStates(serverLevel);
+            if (!FoliaUtil.isFoliaServer()) {
+                preCaptureStates(serverLevel);
+            }
             try {
                 if (!configuredFeature.place(
                         populator,
@@ -614,10 +610,14 @@ public final class PaperweightFaweAdapter extends FaweAdapter<net.minecraft.nbt.
                     return null;
                 }
                 List<CraftBlockState> placedBlocks = new ArrayList<>(populator.getSnapshotBlocks());
-                placedBlocks.addAll(serverLevel.capturedBlockStates.values());
+                if (!FoliaUtil.isFoliaServer()) {
+                    placedBlocks.addAll(serverLevel.capturedBlockStates.values());
+                }
                 return placedBlocks;
             } finally {
-                postCaptureBlockStates(serverLevel);
+                if (!FoliaUtil.isFoliaServer()) {
+                    postCaptureBlockStates(serverLevel);
+                }
             }
         });
 
@@ -640,7 +640,9 @@ public final class PaperweightFaweAdapter extends FaweAdapter<net.minecraft.nbt.
         FaweBlockStateListPopulator populator = new FaweBlockStateListPopulator(serverLevel);
         access.setDelegate(populator);
         List<CraftBlockState> placed = syncRegion(world, pt, () -> {
-            preCaptureStates(serverLevel);
+            if (!FoliaUtil.isFoliaServer()) {
+                preCaptureStates(serverLevel);
+            }
             try {
                 StructureStart structureStart = structure.generate(
                         structureRegistry.wrapAsHolder(structure),
@@ -682,15 +684,63 @@ public final class PaperweightFaweAdapter extends FaweAdapter<net.minecraft.nbt.
                             ), chunkPosx
                     ));
                     List<CraftBlockState> placedBlocks = new ArrayList<>(populator.getSnapshotBlocks());
-                    placedBlocks.addAll(serverLevel.capturedBlockStates.values());
+                    if (!FoliaUtil.isFoliaServer()) {
+                        placedBlocks.addAll(serverLevel.capturedBlockStates.values());
+                    }
                     return placedBlocks;
                 }
             } finally {
-                postCaptureBlockStates(serverLevel);
+                if (!FoliaUtil.isFoliaServer()) {
+                    postCaptureBlockStates(serverLevel);
+                }
             }
         });
 
         return placeFeatureIntoSession(editSession, populator, placed);
+    }
+
+    @Override
+    public boolean generateTree(
+            final TreeType treeType,
+            final World world,
+            final EditSession session,
+            final BlockVector3 pt
+    ) throws MaxChangedBlocksException {
+        ServerLevel serverLevel = getServerLevel(world);
+        ChunkGenerator generator = serverLevel.getMinecraftWorld().getChunkSource().getGenerator();
+
+        PlacedFeature placedFeature = serverLevel
+                .registryAccess()
+                .lookupOrThrow(Registries.PLACED_FEATURE)
+                .getValue(ResourceLocation.tryParse(treeType.id()));
+
+        FaweBlockStateListPopulator populator = new FaweBlockStateListPopulator(serverLevel);
+        List<CraftBlockState> placed = syncRegion(world, pt, () -> {
+            if (!FoliaUtil.isFoliaServer()) {
+                preCaptureStates(serverLevel);
+            }
+            try {
+                if (!placedFeature.place(
+                        populator,
+                        generator,
+                        serverLevel.random,
+                        new BlockPos(pt.x(), pt.y(), pt.z())
+                )) {
+                    return null;
+                }
+                List<CraftBlockState> placedBlocks = new ArrayList<>(populator.getSnapshotBlocks());
+                if (!FoliaUtil.isFoliaServer()) {
+                    placedBlocks.addAll(serverLevel.capturedBlockStates.values());
+                }
+                return placedBlocks;
+            } finally {
+                if (!FoliaUtil.isFoliaServer()) {
+                    postCaptureBlockStates(serverLevel);
+                }
+            }
+        });
+
+        return placeFeatureIntoSession(session, populator, placed);
     }
 
     private boolean placeFeatureIntoSession(
@@ -848,7 +898,7 @@ public final class PaperweightFaweAdapter extends FaweAdapter<net.minecraft.nbt.
 
     @Override
     public RelighterFactory getRelighterFactory() {
-        if (PaperLib.isPaper()) {
+        if (PaperSupport.isPaper()) {
             return new PaperweightStarlightRelighterFactory();
         } else {
             return new NMSRelighterFactory();
@@ -880,7 +930,7 @@ public final class PaperweightFaweAdapter extends FaweAdapter<net.minecraft.nbt.
     }
 
     private boolean wasAccessibleSinceLastSave(ChunkHolder holder) {
-        if (PaperLib.isPaper()) { // Papers new chunk system has no related replacement - therefor we assume true.
+        if (PaperSupport.isPaper()) { // Papers new chunk system has no related replacement - therefor we assume true.
             return true;
         }
         try {

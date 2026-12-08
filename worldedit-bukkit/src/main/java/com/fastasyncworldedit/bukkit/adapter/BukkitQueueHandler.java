@@ -3,6 +3,7 @@ package com.fastasyncworldedit.bukkit.adapter;
 import co.aikar.timings.Timings;
 import com.fastasyncworldedit.bukkit.listener.ChunkListener;
 import com.fastasyncworldedit.core.queue.implementation.QueueHandler;
+import com.fastasyncworldedit.core.util.FoliaUtil;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -30,6 +31,9 @@ public class BukkitQueueHandler extends QueueHandler {
 
     @Override
     public void startUnsafe(boolean parallel) {
+        if (FoliaUtil.isFoliaServer()) {
+            return;
+        }
         ChunkListener.physicsFreeze = true;
         if (parallel) {
             try {
@@ -50,6 +54,9 @@ public class BukkitQueueHandler extends QueueHandler {
 
     @Override
     public void endUnsafe(boolean parallel) {
+        if (FoliaUtil.isFoliaServer()) {
+            return;
+        }
         ChunkListener.physicsFreeze = false;
         if (parallel) {
             try {

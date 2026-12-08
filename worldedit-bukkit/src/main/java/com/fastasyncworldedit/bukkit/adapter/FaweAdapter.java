@@ -1,28 +1,25 @@
 package com.fastasyncworldedit.bukkit.adapter;
 
+import com.fastasyncworldedit.bukkit.util.BukkitTaskManager;
 import com.fastasyncworldedit.core.util.FoliaUtil;
 import com.fastasyncworldedit.core.util.TaskManager;
 import com.sk89q.worldedit.EditSession;
 import com.sk89q.worldedit.bukkit.BukkitAdapter;
 import com.sk89q.worldedit.bukkit.BukkitWorld;
-import com.sk89q.worldedit.bukkit.WorldEditPlugin;
 import com.sk89q.worldedit.bukkit.adapter.BukkitImplAdapter;
 import com.sk89q.worldedit.math.BlockVector3;
 import com.sk89q.worldedit.registry.state.Property;
 import com.sk89q.worldedit.util.TreeGenerator;
-import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.TreeType;
 import org.bukkit.World;
-import org.bukkit.block.Block;
 import org.bukkit.block.BlockState;
 
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Predicate;
 
 /**
  * A base class for version-specific implementations of the BukkitImplAdapter
@@ -40,6 +37,11 @@ public abstract class FaweAdapter<TAG, SERVER_LEVEL> extends CachedBukkitAdapter
 
     protected FaweAdapter(final BukkitImplAdapter<TAG> parent) {
         this.parent = parent;
+    }
+
+    @Override
+    public void initializeRegistries() {
+        parent.initializeRegistries();
     }
 
     @Override
@@ -93,76 +95,16 @@ public abstract class FaweAdapter<TAG, SERVER_LEVEL> extends CachedBukkitAdapter
             BlockVector3 target,
             World world
     ) {
-        if (Bukkit.isOwnedByCurrentRegion(world, target.x() >> 4, target.z() >> 4)) {
-            return generateTreeFoliaInternal(treeType, editSession, target, world);
-        }
-
-        CompletableFuture<Boolean> future = new CompletableFuture<>();
-
-        Bukkit.getServer().getRegionScheduler().run(
-                WorldEditPlugin.getInstance(),
-                world,
-                target.x() >> 4,
-                target.z() >> 4,
-                task -> {
-                    try {
-                        boolean result = generateTreeFoliaInternal(treeType, editSession, target, world);
-                        future.complete(result);
-                    } catch (Exception e) {
-                        future.completeExceptionally(e);
-                    }
-                }
-        );
-
-        try {
-            return future.get();
-        } catch (Exception e) {
-            throw new RuntimeException("Failed to generate tree on Folia", e);
-        }
-    }
-
-    private boolean generateTreeFoliaInternal(
-            TreeType treeType,
-            EditSession editSession,
-            BlockVector3 target,
-            World world
-    ) {
-        Set<BlockVector3> beforeBlocks = new HashSet<>();
-
-        int radius = 10;
-        int height = 32;
-        for (int x = -radius; x <= radius; x++) {
-            for (int y = -5; y <= height; y++) {
-                for (int z = -radius; z <= radius; z++) {
-                    BlockVector3 pos = target.add(x, y, z);
-                    org.bukkit.block.Block block = world.getBlockAt(pos.x(), pos.y(), pos.z());
-                    if (block.getType() != Material.AIR) {
-                        beforeBlocks.add(pos);
-                    }
-                }
-            }
-        }
-
-        boolean generated = world.generateTree(BukkitAdapter.adapt(world, target), treeType);
-
-        if (!generated) {
-            return false;
-        }
-
-        List<BlockState> newBlocks = new ArrayList<>();
-        for (int x = -radius; x <= radius; x++) {
-            for (int y = -5; y <= height; y++) {
-                for (int z = -radius; z <= radius; z++) {
-                    BlockVector3 pos = target.add(x, y, z);
-                    if (!beforeBlocks.contains(pos)) {
-                        Block block = world.getBlockAt(pos.x(), pos.y(), pos.z());
-                        if (block.getType() != Material.AIR) {
-                            newBlocks.add(block.getState());
-                        }
-                    }
-                }
-            }
-        }
+        List<BlockState> newBlocks = BukkitTaskManager.syncRegion(world, target.x() >> 4, target.z() >> 4, () -> {
+            List<BlockState> captured = new ArrayList<>();
+            Predicate<BlockState> capture = state -> {
+                captured.add(state);
+                return false;
+            };
+            boolean generated = world.generateTree(BukkitAdapter.adapt(world, target),
+                    ThreadLocalRandom.current(), treeType, capture);
+            return generated ? captured : List.of();
+        });
 
         for (BlockState blockState : newBlocks) {
             editSession.setBlock(blockState.getX(), blockState.getY(), blockState.getZ(),

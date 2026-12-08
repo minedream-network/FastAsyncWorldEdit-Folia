@@ -11,11 +11,15 @@ import com.fastasyncworldedit.core.queue.IQueueExtent;
 import com.fastasyncworldedit.core.queue.implementation.QueueHandler;
 import com.fastasyncworldedit.core.queue.implementation.blocks.CharGetBlocks;
 import com.fastasyncworldedit.core.util.MemUtil;
+import com.fastasyncworldedit.core.util.FoliaUtil;
 import com.fastasyncworldedit.core.util.task.FaweThreadUtil;
 import com.sk89q.worldedit.extent.Extent;
+import com.sk89q.worldedit.bukkit.WorldEditPlugin;
 import com.sk89q.worldedit.internal.util.LogManagerCompat;
 import com.sk89q.worldedit.util.formatting.text.TextComponent;
 import org.apache.logging.log4j.Logger;
+import org.bukkit.Bukkit;
+import org.bukkit.World;
 
 import java.util.List;
 import java.util.concurrent.Callable;
@@ -142,6 +146,7 @@ public abstract class AbstractBukkitGetBlocks<ServerLevel, LevelChunk> extends C
     }
 
     protected <T extends Future<T>> T handleCallFinalizer(
+            final World world,
             final List<Runnable> syncTasks,
             final Runnable callback,
             final Runnable finalizer
@@ -171,6 +176,22 @@ public abstract class AbstractBukkitGetBlocks<ServerLevel, LevelChunk> extends C
                 }
             };
             //noinspection unchecked - required at compile time
+            if (FoliaUtil.isFoliaServer()) {
+                CompletableFuture<Future<?>> result = new CompletableFuture<>();
+                Runnable regionTask = () -> {
+                    try {
+                        result.complete(chain.call());
+                    } catch (Throwable e) {
+                        result.completeExceptionally(e);
+                    }
+                };
+                if (Bukkit.isOwnedByCurrentRegion(world, chunkX, chunkZ)) {
+                    regionTask.run();
+                } else {
+                    Bukkit.getRegionScheduler().execute(WorldEditPlugin.getInstance(), world, chunkX, chunkZ, regionTask);
+                }
+                return (T) (Future) result;
+            }
             return (T) (Future) queueHandler.sync(chain);
         } else {
             if (callback != null) {

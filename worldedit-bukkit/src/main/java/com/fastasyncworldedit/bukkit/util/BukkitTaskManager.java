@@ -2,25 +2,54 @@ package com.fastasyncworldedit.bukkit.util;
 
 import com.fastasyncworldedit.core.util.FoliaUtil;
 import com.fastasyncworldedit.core.util.TaskManager;
+import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import org.bukkit.Bukkit;
+import org.bukkit.World;
+import com.sk89q.worldedit.bukkit.WorldEditPlugin;
 import org.bukkit.plugin.Plugin;
 
 import javax.annotation.Nonnull;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 public class BukkitTaskManager extends TaskManager {
 
     private final Plugin plugin;
+    private final AtomicInteger nextTaskId = new AtomicInteger();
+    private final ConcurrentHashMap<Integer, ScheduledTask> regionTasks = new ConcurrentHashMap<>();
 
     public BukkitTaskManager(final Plugin plugin) {
         this.plugin = plugin;
     }
 
+    public static <T> T syncRegion(World world, int chunkX, int chunkZ, Supplier<T> supplier) {
+        if (!FoliaUtil.isFoliaServer()) {
+            return TaskManager.taskManager().sync(supplier);
+        }
+        if (Bukkit.isOwnedByCurrentRegion(world, chunkX, chunkZ)) {
+            return supplier.get();
+        }
+        CompletableFuture<T> future = new CompletableFuture<>();
+        Bukkit.getRegionScheduler().execute(WorldEditPlugin.getInstance(), world, chunkX, chunkZ, () -> {
+            try {
+                future.complete(supplier.get());
+            } catch (Throwable e) {
+                future.completeExceptionally(e);
+            }
+        });
+        return future.join();
+    }
+
     @Override
     public int repeat(@Nonnull final Runnable runnable, final int interval) {
         if (FoliaUtil.isFoliaServer()) {
-            this.plugin.getServer().getGlobalRegionScheduler().runAtFixedRate(this.plugin, scheduledTask -> runnable.run(), interval, interval);
-            return 0;
+            int id = nextTaskId.incrementAndGet();
+            regionTasks.put(id, this.plugin.getServer().getGlobalRegionScheduler().runAtFixedRate(
+                    this.plugin, scheduledTask -> runnable.run(), Math.max(1, interval), Math.max(1, interval)));
+            return id;
         }
         return this.plugin.getServer().getScheduler().scheduleSyncRepeatingTask(this.plugin, runnable, interval, interval);
     }
@@ -28,8 +57,11 @@ public class BukkitTaskManager extends TaskManager {
     @Override
     public int repeatAsync(@Nonnull final Runnable runnable, final int interval) {
         if (FoliaUtil.isFoliaServer()) {
-            this.plugin.getServer().getAsyncScheduler().runAtFixedRate(this.plugin, scheduledTask -> runnable.run(), interval * 50L, interval * 50L, TimeUnit.MILLISECONDS);
-            return 0;
+            int id = nextTaskId.incrementAndGet();
+            long period = Math.max(1, interval) * 50L;
+            regionTasks.put(id, this.plugin.getServer().getAsyncScheduler().runAtFixedRate(
+                    this.plugin, scheduledTask -> runnable.run(), period, period, TimeUnit.MILLISECONDS));
+            return id;
         }
         return this.plugin.getServer().getScheduler().scheduleAsyncRepeatingTask(this.plugin, runnable, interval, interval);
     }
@@ -82,6 +114,10 @@ public class BukkitTaskManager extends TaskManager {
     public void cancel(final int task) {
         if (task != -1) {
             if (FoliaUtil.isFoliaServer()) {
+                ScheduledTask scheduled = regionTasks.remove(task);
+                if (scheduled != null) {
+                    scheduled.cancel();
+                }
                 return;
             }
             Bukkit.getScheduler().cancelTask(task);
